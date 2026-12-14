@@ -1,0 +1,35 @@
+#!/usr/bin/env node
+'use strict';
+// skill-find: the command. Linked as ~/.local/bin/skill-find. All logic is in ~/.claude/scripts/lib/skill-find.cjs.
+// Docs: ~/reports/stack-review-20261124/DESIGN-skill-access.md
+const os = require('os');
+const path = require('path');
+
+const HOME = os.homedir();
+let F, S;
+try {
+  const here = path.join(__dirname, '..', 'lib');
+  F = require(path.join(here, 'skill-find.cjs'));
+  S = require(path.join(here, 'skill-index.cjs'));
+} catch (e) {
+  process.stderr.write(`skill-find: cannot load its library (${e.message})\n`);
+  process.exit(1);
+}
+// MCP tools and plugins are a bonus on top of the skills search: if their library is missing or broken the command is the skills-only
+// search it always was. See ~/.claude/scripts/lib/capability-index.cjs.
+let C = null;
+try { C = require(path.join(HOME, '.claude/scripts/lib/capability-index.cjs')); } catch { C = null; }
+const deps = {
+  loadIndex: () => S.buildSkillIndex(),
+  rank: S.rankSkills,
+  session: process.env.CLAUDE_CODE_SESSION_ID || '',
+  log: (row) => F.logUse(F.ledgerPath(process.env), row),
+};
+if (C) {
+  deps.loadTools = () => C.loadMcpRecords(process.env);
+  deps.loadPlugins = () => C.loadPluginRecords(process.env);
+}
+const out = F.run(process.argv.slice(2), deps);
+process.stdout.write(out.stdout);
+process.stderr.write(out.stderr);
+process.exitCode = out.code;

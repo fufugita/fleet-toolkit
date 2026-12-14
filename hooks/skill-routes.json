@@ -1,0 +1,462 @@
+{
+  "version": 12,
+  "comment": "Deterministic skill routes. A route fires on something the system sees (a phrase you typed, a command that ran, an error it printed) and names ONE skill. Each route needs at least one positive condition; any/all/none inside a field, every field present must hold; ties break by priority then id. 'exclude' lists sessions and commands the router stays out of (exclude.command: tools whose output is ABOUT skills, such as skill-find, never count as a situation). 'cue' is one line per session, on the first prompt of min_words or more, that names the skill-find command instead of a skill; it is sent only if that command is installed. Every route here fired in the replay of real history; routes with zero matches in 11 weeks were removed (hf-jobs, ghsa, find-by-content, scheduled-silent) and deja-recall is covered by the deja hook. After editing run: skill-router validate && node ~/.claude/scripts/tests/skill-router.test.cjs && node ~/.claude/scripts/tests/skill-router-table.test.cjs && node ~/.claude/scripts/skill-router-replay.cjs. Docs: ~/reports/stack-review-20261124/ROUTING.md The judge (v11, inject mode only): a small local model reads the words you typed and the match route's candidates (our skills, plugin skills) and picks one or none; a model that is slow, down or unsure leaves the match to the word ranker. Switch: skill-router judge off. The tool-turn judge (v12, judge.tools): while the agent works, a helper asks the same model which skill the work so far calls for, and the next tool event hands the answer to the agent; no tool call ever waits for the model. Same switch: skill-router judge off.",
+  "limits": {
+    "max_per_session": 20,
+    "message_max_chars": 360
+  },
+  "cue": {
+    "id": "find-cue",
+    "command": "skill-find",
+    "on": [
+      "prompt"
+    ],
+    "min_words": 5,
+    "text": "Before specialised work, or after an error you cannot place, search skills, MCP tools and plugins: skill-find \"<5-8 words about what you are doing>\" (one call, under a second; prints the best matches, the SKILL.md to Read, and the ToolSearch line for a tool)."
+  },
+  "match": {
+    "id": "own-match",
+    "on": [
+      "prompt"
+    ],
+    "min_words": 6,
+    "min_score": 12,
+    "short_words": 7,
+    "short_score": 16,
+    "max_per_session": 10,
+    "inject": "body",
+    "body_min_score": 14,
+    "inject_max_chars": 8000,
+    "plugin_skills": true,
+    "plugin_min_score": 30,
+    "own_roots": [
+      "~/.claude/skills",
+      "~/.agents",
+      "/opt/pentest-methodology",
+      "/opt/nightshift"
+    ],
+    "deny": [
+      "how",
+      "why",
+      "recall",
+      "reflect",
+      "correct",
+      "correlate",
+      "cost",
+      "status",
+      "bro",
+      "teach",
+      "swarm",
+      "arena",
+      "architect",
+      "interrogate",
+      "using-agent-skills"
+    ],
+    "tools": true
+  },
+  "judge": {
+    "mode": "inject",
+    "endpoint": "http://<JUDGE_HOST>:11435",
+    "model": "<JUDGE_MODEL>",
+    "timeout_ms": 1800,
+    "accept_score": 30,
+    "floors": {
+      "skill": 8,
+      "plugin": 10,
+      "tool": 3
+    },
+    "pick_max_none": 0.2,
+    "veto_min_none": 0.9,
+    "tools": {
+      "mode": "inject",
+      "first_after_s": 20,
+      "min_interval_s": 15,
+      "max_asks": 60,
+      "max_nudges": 20,
+      "pick_max_none": 0.1,
+      "floors": {
+        "skill": 2,
+        "plugin": 3
+      },
+      "inject": "body",
+      "inject_max_chars": 6000,
+      "timeout_ms": 2500
+    },
+    "keep_alive": "24h"
+  },
+  "exclude": {
+    "cwd": [
+      "/\\.claude-mem/observer-sessions"
+    ],
+    "prompt": [
+      "^Condense the tool payload below",
+      "^Review this change for security vulnerabilities",
+      "^You previously flagged these candidate",
+      "^<bash-input>",
+      "^The app was quit while you were working"
+    ],
+    "command": [
+      "(^|[;&|(`\\n])\\s*((time|timeout\\s+\\d+s?|nice|env)\\s+)*([A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(skill-find|skill-router|mcptoon)(\\s|$)"
+    ]
+  },
+  "routes": [
+    {
+      "id": "pentest-first",
+      "skill": "pentest-methodology",
+      "priority": 9,
+      "on": [
+        "prompt"
+      ],
+      "why": "CLAUDE.md: any pentest, red-team or bug-bounty task starts with the pentest methodology.",
+      "promptHead": {
+        "any": [
+          "\\b(bug[ -]?bounty|hackerone|bugcrowd|red[ -]?team(ing)?|ctf)\\b",
+          "\\bauthori[sz]ed\\s+pen-?test",
+          "\\b(start|begin|kick ?off|conduct|perform|launch|resume)\\b.{0,25}\\bpen-?test(s|ing)?\\b"
+        ],
+        "none": [
+          "pen-?test[- ]?(lock|locked|methodology|automation|plugin|tools?|intelligence)\\b",
+          "(^|\\n)(diff --git|@@ |\\+\\+\\+ |--- a/|\\+\\s*#)"
+        ]
+      }
+    },
+    {
+      "id": "pentest-engagement",
+      "skill": "pentest-methodology",
+      "priority": 9,
+      "on": [
+        "prompt"
+      ],
+      "why": "CLAUDE.md: any pentest, red-team or bug-bounty task starts with the pentest methodology.",
+      "promptHead": {
+        "all": [
+          "\\bpen-?test(er|ers|s|ing)?\\b",
+          "(\\bfindings?\\b|\\bRoE\\b|rules of engagement|\\brecon\\b|\\bvulns?\\b|vulnerab|\\bengagement\\b)"
+        ],
+        "none": [
+          "(^|\\n)(diff --git|@@ |\\+\\+\\+ |--- a/|\\+\\s*#)"
+        ]
+      }
+    },
+    {
+      "id": "engagement-cwd",
+      "skill": "pentest-methodology",
+      "priority": 9,
+      "on": [
+        "prompt"
+      ],
+      "why": "CLAUDE.md: any pentest session starts with the pentest methodology; this session runs inside an engagement folder.",
+      "cwd": {
+        "any": [
+          "/naevis/engagements/[^/]+"
+        ]
+      }
+    },
+    {
+      "id": "rea-first",
+      "skill": "rea-build",
+      "priority": 8,
+      "on": [
+        "prompt"
+      ],
+      "why": "CLAUDE.md: building something similar to an existing product starts with reverse-engineering it (REA).",
+      "prompt": {
+        "any": [
+          "\\breverse[- ]engineer(ing)?\\b",
+          "\\bREA\\b",
+          "\\b(make|build|write|create|code)\\s+(our|my)\\s+own\\s+(version|implementation|copy|open[- ]?source|homebrew)",
+          "\\b(open[- ]?source|homebrew)\\s+(version|alternative|clone)\\s+(of|to)\\b"
+        ]
+      }
+    },
+    {
+      "id": "repo-assess",
+      "skill": "repo-value-assess",
+      "priority": 6,
+      "on": [
+        "prompt"
+      ],
+      "why": "Assessing repos or tools for this setup has a fixed rubric: evidence, score, then ADOPT, TRIAL, WATCH or SKIP.",
+      "prompt": {
+        "any": [
+          "\\bstarred (repos?|repositories)\\b",
+          "\\bmy (git )?stars\\b",
+          "\\bworth (adopting|integrating|keeping|installing)\\b",
+          "\\b(assess|evaluate|vet)\\s+(this|these|the)\\s+(repo|repos|repositories|tool|tools|project)\\b"
+        ]
+      }
+    },
+    {
+      "id": "floorplan-ask",
+      "skill": "floorplan",
+      "priority": 4,
+      "on": [
+        "prompt"
+      ],
+      "why": "A visual map of a codebase is what the floorplan skill produces.",
+      "prompt": {
+        "any": [
+          "\\bfloor-?plan\\b",
+          "\\b(map|diagram|visuali[sz]e)\\b.{0,25}\\b(my|the|this)\\b.{0,15}\\b(codebase|repo|repository|architecture|app)\\b"
+        ]
+      }
+    },
+    {
+      "id": "oom-kill",
+      "skill": "cgroup-oom-attribution-triage",
+      "priority": 8,
+      "on": [
+        "post",
+        "fail"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "A service was killed by the kernel or its cgroup (OOM or SIGKILL); attribute the kill from cgroup and kernel evidence before blaming the service.",
+      "command": {
+        "none": [
+          "\\.(md|cjs|py|js|json)\\b"
+        ]
+      },
+      "output": {
+        "any": [
+          "(result|status)\\W{0,3}oom-kill",
+          "\\boom-killer\\b",
+          "\\boom-kill:",
+          "Out of memory: Killed process",
+          "code=killed, status=9/KILL"
+        ]
+      }
+    },
+    {
+      "id": "restic-401",
+      "skill": "restic-rest-server-password-domains",
+      "inject": "body",
+      "priority": 7,
+      "on": [
+        "post",
+        "fail"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "A restic REST 401 in this fleet usually means the wrong password domain: each server has its own htpasswd.",
+      "command": {
+        "any": [
+          "\\brestic\\b",
+          "<BACKUP_JOB>"
+        ],
+        "none": [
+          "\\.md\\b"
+        ]
+      },
+      "output": {
+        "any": [
+          "\\b401\\b.{0,60}Unauthori[sz]ed",
+          "Invalid htpasswd"
+        ]
+      }
+    },
+    {
+      "id": "podman-uid",
+      "skill": "podman-state-dir-uid-drift",
+      "inject": "body",
+      "priority": 6,
+      "on": [
+        "post",
+        "fail"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "A rootless podman container or its backup failing on permissions after a restart is the state-directory uid drift pattern.",
+      "command": {
+        "any": [
+          "\\bpodman\\b"
+        ],
+        "none": [
+          "\\.md\\b"
+        ]
+      },
+      "output": {
+        "all": [
+          "(permission denied|operation not permitted|EACCES|lchown)",
+          "(containers/storage|\\.local/share/containers|userns|subuid|overlay|rootless|newuidmap)"
+        ]
+      }
+    },
+    {
+      "id": "json-config-edit",
+      "skill": "json-heredoc-and-cross-tree-edit-guard",
+      "priority": 6,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "Editing live agent JSON config through a shell redirect or heredoc can corrupt it; check that it still parses.",
+      "command": {
+        "all": [
+          "(jobs\\.json|\\.claude\\.json|settings(\\.local)?\\.json|plugin-router\\.json)",
+          "(\\bsed\\s+-i\\b|\\btee\\b|>\\s*\\S*(jobs|settings|claude|plugin-router)\\S*\\.json|json\\.dump\\(|\\.write_text\\(|open\\([^)]*,\\s*['\"]w)"
+        ],
+        "none": [
+          "\\bjq\\b.*\\.tmp"
+        ]
+      }
+    },
+    {
+      "id": "router-config-file",
+      "skill": "phase-router-alias-registration-discipline",
+      "priority": 7,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Edit",
+        "Write",
+        "MultiEdit"
+      ],
+      "why": "The gateway router config has two surfaces that must agree, and an alias change touches four.",
+      "path": {
+        "any": [
+          "claude-code-router\\.yaml$",
+          "phase_router\\.py$"
+        ]
+      }
+    },
+    {
+      "id": "router-config-cmd",
+      "skill": "phase-router-alias-registration-discipline",
+      "priority": 7,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "The gateway router config has two surfaces that must agree, and an alias change touches four.",
+      "command": {
+        "any": [
+          "\\bsed\\s+-i\\b[^|;&\\n]*(claude-code-router\\.yaml|phase_router\\.py)",
+          "\\btee\\b[^|;&\\n]*(claude-code-router\\.yaml|phase_router\\.py)",
+          ">\\s*\\S*(claude-code-router\\.yaml|phase_router\\.py)",
+          "\\b(cp|mv|install|scp|rsync)\\b[^|;&\\n]*\\s\\S*(claude-code-router\\.yaml|phase_router\\.py)\\s*(?:$|[;&|\\n'\"])"
+        ],
+        "none": [
+          "/tmp/"
+        ]
+      }
+    },
+    {
+      "id": "hotmd-file",
+      "skill": "hotmd-rollover",
+      "priority": 6,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Edit",
+        "Write",
+        "MultiEdit"
+      ],
+      "why": "hot.md is injected at every session start and is capped; roll old entries over instead of only appending.",
+      "path": {
+        "any": [
+          "wiki/hot\\.md$"
+        ]
+      }
+    },
+    {
+      "id": "hotmd-cmd",
+      "skill": "hotmd-rollover",
+      "priority": 6,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "hot.md is injected at every session start and is capped; roll old entries over instead of only appending.",
+      "command": {
+        "any": [
+          ">>?\\s*\\S*wiki/hot\\.md",
+          "\\btee\\b[^|;&\\n]*wiki/hot\\.md",
+          "\\bsed\\s+-i\\b[^|;&\\n]*wiki/hot\\.md"
+        ]
+      }
+    },
+    {
+      "id": "code-search-mcp",
+      "mcp": [
+        "mcp__codebase-memory-mcp__search_graph",
+        "mcp__codebase-memory-mcp__trace_path",
+        "mcp__serena__find_symbol"
+      ],
+      "priority": 3,
+      "on": [
+        "post"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "after": 3,
+      "why": "Three shell searches over code so far: CLAUDE.md puts the code graph first for structure and callers (index_repository first if it is not indexed).",
+      "command": {
+        "any": [
+          "(^|[;&|(`\\n]\\s*)(rg|ag|ack|grep\\s+-[a-zA-Z]*[rR][a-zA-Z]*|grep\\s+--recursive|git\\s+grep)\\b"
+        ],
+        "all": [
+          "\\.(rs|py|ts|tsx|js|jsx|mjs|cjs|go|java|kt|c|cc|cpp|h|hpp|rb|php|cs|swift)\\b|--type[= ](rust|py|ts|js|go|cpp|java)\\b|\\s-t\\s?(rust|py|ts|js|go|cpp|java)\\b|\\b(fn|def|class|struct|impl|interface|func|function|enum|trait)\\s+[A-Za-z_]|(^|[\\s'/])(src|crates|lib|pkg|cmd|internal|packages)/"
+        ],
+        "none": [
+          "skill-find|skill-router|capability-|mcptoon",
+          "\\b(ssh|scp)\\s",
+          "site-packages|/\\.hermes|/\\.local/share|/\\.config/|/\\.claude|\\.omniroute|/etc/|/var/log|node_modules|/\\.cache|/\\.npm"
+        ]
+      },
+      "cwd": {
+        "none": [
+          "/naevis/engagements/",
+          "/\\.claude-mem/"
+        ]
+      }
+    },
+    {
+      "id": "debug-failure",
+      "skill": "superpowers:systematic-debugging",
+      "priority": 3,
+      "on": [
+        "post",
+        "fail"
+      ],
+      "tools": [
+        "Bash"
+      ],
+      "why": "A test or build just failed; find the root cause before proposing a fix.",
+      "command": {
+        "any": [
+          "\\b(pytest|py\\.test|unittest|npm\\s+(run\\s+)?test|node\\s+--test|cargo\\s+(test|build)|go\\s+test|tsc)\\b"
+        ],
+        "none": [
+          "\\.md\\b"
+        ]
+      },
+      "output": {
+        "any": [
+          "\\b[1-9]\\d*\\s+(failed|failing)\\b",
+          "(^|\\n)\\s*FAILED\\s",
+          "test result: FAILED",
+          "--- FAIL:",
+          "AssertionError",
+          "Traceback \\(most recent call last\\)",
+          "error\\[E\\d+\\]",
+          "\\bnot ok \\d+",
+          "(^|\\n)\\s*✖ ",
+          "ℹ fail [1-9]"
+        ]
+      }
+    }
+  ]
+}

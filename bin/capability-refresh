@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# capability-refresh: rebuild the MCP tool index skill-find reads.
+# Repo-relative: the logic lives in lib/capability-refresh-cli.cjs.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec node "$DIR/lib/capability-refresh-cli.cjs" "$@"

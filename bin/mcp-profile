@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""mcp-profile: park idle MCP servers in named profile files and bring them back.
+
+  mcp-profile list
+  mcp-profile park [-n] <profile> <server> [<server> ...]   move user-scope servers into ~/.claude/mcp-profiles/<profile>.json
+  mcp-profile on   [-n] <profile>                            add every server of the profile back to user scope
+  mcp-profile off  [-n] <profile>                            remove every server of the profile from user scope (kept in its file)
+
+  Add  --file PATH  to any of them to work on a JSON file that holds an "mcpServers" table (the desktop app's own
+  ~/.config/Claude/claude_desktop_config.json) instead of user scope. A file edit is one atomic write: the file's exact JSON
+  style must round-trip (else nothing is written), the original is copied to <file>.bak-<time>-pre-mcp-profile (mode 600) first,
+  and the edit is redone from a fresh read if the file changed while it was prepared. Use a separate profile name for a file
+  (for example desktop-idle) so its entries are not mixed with user scope. The app reads that file only at launch.
+  --section NAME says which key holds the servers when it is not "mcpServers" (VS Code and the mcptoon gateway use "servers").
+
+The work is done by the claude CLI (`claude mcp add-json ... -` with the JSON on stdin, and `claude mcp remove`, both with
+`-s user`), so ~/.claude.json is written by Claude Code itself, with its own locking, and no server config ever appears on a
+command line. The profile file is written and read back BEFORE anything is removed, so a parked config cannot be lost.
+Because of that stdin route, `on` for user scope only works in a normal terminal: inside a Claude Code session the CLI
+refuses stdin JSON (its permission prompt could not show the server) and this tool stops with exit 2 and says so. `park`,
+`off`, `list` and everything with --file work inside a session.
+Profile files are mode 600 in a mode 700 directory (a config may hold env values). Changes reach NEW sessions only.
+-n / --dry-run prints the plan and changes nothing.
+Exit codes: 0 ok, 1 something failed part-way (the message says what), 2 refused before any change.
+"""
+import argparse
+import copy
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CLAUDE = os.environ.get("MCP_PROFILE_CLAUDE", "claude")
+PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+SECTION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,30}$")
+SERVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
+
+
+def home():
+    return pathlib.Path(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def claude_json():
+    return home() / ".claude.json"
+
+
+def profile_dir():
+    return home() / ".claude" / "mcp-profiles"
+
+
+def user_servers():
+    try:
+        data = json.loads(claude_json().read_text())
+    except (OSError, ValueError) as e:
+        raise SystemExit("cannot read %s: %s" % (claude_json(), e))
+    return dict(data.get("mcpServers") or {})
+
+
+def norm(cfg):
+    c = dict(cfg or {})
+    if c.get("type") == "stdio":
+        c.pop("type")
+    if c.get("args") == []:
+        c.pop("args")  # the CLI stores an entry that was saved without args as "args": []
+    return c
+
+
+def load_profile(name):
+    p = profile_dir() / (name + ".json")
+    if not p.exists():
+        return {}
+    return dict(json.loads(p.read_text()).get("mcpServers") or {})
+
+
+def save_profile(name, servers):
+    d = profile_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    target = d / (name + ".json")
+    fd, tmp = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=str(d))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"mcpServers": servers}, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return target
+
+
+def cli(*args, stdin=None):
+    r = subprocess.run([CLAUDE, "mcp", *args], input=stdin, capture_output=True, text=True, cwd=str(home()), timeout=120)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def refuse(msg):
+    print("refused: " + msg)
+    return 2
+
+
+def cmd_park(profile, names, dry):
+    cur = user_servers()
+    prof = load_profile(profile)
+    plan = []
+    for n in names:
+        if n in cur:
+            if n in prof and norm(prof[n]) != norm(cur[n]):
+                return refuse("%s is in user scope and in profile %s with a different config; nothing changed" % (n, profile))
+            plan.append(("park", n))
+        elif n in prof:
+            plan.append(("already", n))
+        else:
+            return refuse("%s is neither in user scope nor in profile %s; nothing changed" % (n, profile))
+    for act, n in plan:
+        print("  %-8s %s" % (act, n))
+    if dry:
+        print("dry run: nothing changed")
+        return 0
+    merged = dict(prof)
+    for act, n in plan:
+        if act == "park":
+            merged[n] = cur[n]
+    save_profile(profile, merged)
+    back = load_profile(profile)
+    for act, n in plan:
+        if norm(back.get(n)) != norm(merged[n]):
+            print("FAILED: the profile file does not hold %s after saving; user scope was not touched" % n)
+            return 1
+    bad = 0
+    for act, n in plan:
+        if act != "park":
+            continue
+        rc, out = cli("remove", n, "-s", "user")
+        if n in user_servers():
+            print("  FAILED to remove %s: %s" % (n, out[:120]))
+            bad += 1
+        else:
+            print("  parked %s" % n)
+    return 1 if bad else 0
+
+
+def cmd_on(profile, dry):
+    prof = load_profile(profile)
+    if not prof:
+        return refuse("profile %s is missing or empty" % profile)
+    cur = user_servers()
+    plan = []
+    for n in sorted(prof):
+        if n in cur:
+            plan.append(("already on" if norm(cur[n]) == norm(prof[n]) else "CONFLICT", n))
+        else:
+            plan.append(("add", n))
+    for act, n in plan:
+        print("  %-10s %s" % (act, n))
+    if any(a == "CONFLICT" for a, _ in plan):
+        return refuse("a server with the same name but a different config is already in user scope; nothing changed")
+    if dry:
+        print("dry run: nothing changed")
+        return 0
+    bad = 0
+    for act, n in plan:
+        if act != "add":
+            continue
+        rc, out = cli("add-json", n, "-", "-s", "user", stdin=json.dumps(prof[n]))
+        if rc != 0 and "inside a Claude Code session" in out:
+            return refuse("stopped at %s: the claude CLI will not take a server's JSON from stdin inside a Claude Code session; run this same command in your own terminal" % n)
+        now = user_servers().get(n)
+        if now is None or norm(now) != norm(prof[n]):
+            print("  FAILED to add %s" % n)
+            bad += 1
+        else:
+            print("  added %s" % n)
+    return 1 if bad else 0
+
+
+def cmd_off(profile, dry):
+    prof = load_profile(profile)
+    if not prof:
+        return refuse("profile %s is missing or empty" % profile)
+    cur = user_servers()
+    plan = []
+    for n in sorted(prof):
+        if n not in cur:
+            plan.append(("already off", n))
+        elif norm(cur[n]) == norm(prof[n]):
+            plan.append(("remove", n))
+        else:
+            plan.append(("CONFLICT", n))
+    for act, n in plan:
+        print("  %-11s %s" % (act, n))
+    if any(a == "CONFLICT" for a, _ in plan):
+        return refuse("a server of this profile is in user scope with a different config; nothing changed")
+    if dry:
+        print("dry run: nothing changed")
+        return 0
+    bad = 0
+    for act, n in plan:
+        if act != "remove":
+            continue
+        cli("remove", n, "-s", "user")
+        if n in user_servers():
+            print("  FAILED to remove %s" % n)
+            bad += 1
+        else:
+            print("  removed %s" % n)
+    return 1 if bad else 0
+
+
+def cmd_list():
+    cur = user_servers()
+    d = profile_dir()
+    files = sorted(d.glob("*.json")) if d.exists() else []
+    print("user scope: %d servers" % len(cur))
+    for f in files:
+        prof = load_profile(f.stem)
+        states = []
+        for n in sorted(prof):
+            state = "CONFLICT" if n in cur and norm(cur[n]) != norm(prof[n]) else "on" if n in cur else "parked"
+            states.append("%s=%s" % (n, state))
+        print("profile %-12s %s" % (f.stem, " ".join(states)))
+    if not files:
+        print("no profiles yet")
+    return 0
+
+
+# ---- --file PATH: the same verbs against a JSON file that holds an "mcpServers" table (the desktop app's own config) -------------
+# A file edit is ONE atomic write. The file's exact JSON style is detected and must round-trip byte for byte (else nothing is written);
+# the original is copied to <file>.bak-<time>-pre-mcp-profile (mode 600) first; the write is a rename of an fsynced temporary file that
+# keeps the file's permission bits; and the edit is redone from a fresh read when the file changed while it was being prepared, so a
+# writer that is not this tool is never overwritten with a stale copy. Only the server table may differ afterwards, and that is checked
+# before anything is written and again after.
+
+
+class Refusal(Exception):
+    pass
+
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _detect_format(raw):
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    for indent in (2, 4, "\t"):
+        for ascii_ in (False, True):
+            body = json.dumps(obj, indent=indent, ensure_ascii=ascii_)
+            for newline in ("", "\n"):
+                if body + newline == raw:
+                    return {"indent": indent, "ensure_ascii": ascii_, "newline": newline}
+    return None
+
+
+def _render(obj, fmt):
+    return json.dumps(obj, indent=fmt["indent"], ensure_ascii=fmt["ensure_ascii"]) + fmt["newline"]
+
+
+def _write_backup(path, raw):
+    base, n = path, 0
+    while os.path.exists(path):
+        n += 1
+        path = "%s.%d" % (base, n)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(raw)
+    return path
+
+
+def _atomic_write(path, text):
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    tmp = os.path.join(os.path.dirname(path), ".%s.mcp-profile-%d.tmp" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class FileTarget:
+    def __init__(self, path, section="mcpServers"):
+        self.path = os.path.abspath(os.path.expanduser(path))
+        self.section = section
+
+    def load(self):
+        """(raw, fmt, obj, servers); raises Refusal when the file cannot be edited safely."""
+        try:
+            raw = _read_text(self.path)
+        except OSError as e:
+            raise Refusal("cannot read %s: %s" % (self.path, e.strerror or e))
+        fmt = _detect_format(raw)
+        if fmt is None:
+            raise Refusal("%s is not JSON, or its style does not round-trip exactly; nothing written" % self.path)
+        obj = json.loads(raw)
+        servers = obj.get(self.section) if isinstance(obj, dict) else None
+        if not isinstance(servers, dict):
+            raise Refusal("%s has no %s table; nothing written" % (self.path, self.section))
+        return raw, fmt, obj, servers
+
+    def apply(self, removes, adds, hook=None, attempts=8, expect=None):
+        """One atomic edit of the server table: drop `removes`, set `adds`. 0 done, 2 refused or gave up, 3 overwritten right after."""
+        for attempt in range(1, attempts + 1):
+            try:
+                raw, fmt, obj, servers = self.load()
+            except Refusal as e:
+                print("refused: %s" % e)
+                return 2
+            for n, want in (expect or {}).items():
+                if n in servers and norm(servers[n]) != norm(want):
+                    print("%s no longer matches what was saved (changed while preparing); nothing written" % n)
+                    return 2
+            for n, cfg in adds.items():
+                if n in servers and norm(servers[n]) != norm(cfg):
+                    print("%s now exists in the file with a different config; nothing written" % n)
+                    return 2
+            new = copy.deepcopy(obj)
+            table = new[self.section]
+            for n in removes:
+                table.pop(n, None)
+            for n, cfg in adds.items():
+                table[n] = cfg
+            text = _render(new, fmt)
+            check = json.loads(text)
+            rest = {k: v for k, v in obj.items() if k != self.section}
+            if {k: v for k, v in check.items() if k != self.section} != rest or check[self.section] != table:
+                print("internal check failed: more than the server table would change; nothing written")
+                return 2
+            if hook:
+                hook(attempt)
+            if _sha(_read_text(self.path)) != _sha(raw):
+                print("the file changed while preparing (attempt %d of %d); reading it again" % (attempt, attempts))
+                time.sleep(0.2)
+                continue
+            backup = _write_backup("%s.bak-%s-pre-mcp-profile" % (self.path, time.strftime("%Y%m%d-%H%M%S")), raw)
+            _atomic_write(self.path, text)
+            print("backup:  " + backup)
+            print("written: " + self.path)
+            try:
+                now = json.loads(_read_text(self.path)).get(self.section, {})
+            except (OSError, ValueError):
+                now = None
+            if now is None or any(n in now for n in removes) or any(norm(now.get(n)) != norm(cfg) for n, cfg in adds.items()):
+                print("WARNING: another writer overwrote the change; run it again")
+                return 3
+            print("read-back: ok")
+            return 0
+        print("gave up after %d attempts: the file kept changing; nothing written" % attempts)
+        return 2
+
+
+def file_cmd(verb, profile, names, dry, ft):
+    """park / on / off against a JSON file."""
+    try:
+        raw, fmt, obj, cur = ft.load()
+    except Refusal as e:
+        return refuse(str(e))
+    prof = load_profile(profile)
+    plan = []
+    if verb == "park":
+        for n in names:
+            if n in cur:
+                if n in prof and norm(cur[n]) != norm(prof[n]):
+                    return refuse("%s is in the file and in profile %s with a different config; nothing changed" % (n, profile))
+                plan.append(("park", n))
+            elif n in prof:
+                plan.append(("already", n))
+            else:
+                return refuse("%s is neither in the file nor in profile %s; nothing changed" % (n, profile))
+    else:
+        if not prof:
+            return refuse("profile %s is missing or empty" % profile)
+        for n in sorted(prof):
+            if verb == "on":
+                if n in cur:
+                    plan.append(("already on" if norm(prof[n]) == norm(cur[n]) else "CONFLICT", n))
+                else:
+                    plan.append(("add", n))
+            elif n not in cur:
+                plan.append(("already off", n))
+            elif norm(prof[n]) == norm(cur[n]):
+                plan.append(("remove", n))
+            else:
+                plan.append(("CONFLICT", n))
+    print("file: " + ft.path)
+    for act, n in plan:
+        print("  %-11s %s" % (act, n))
+    if any(a == "CONFLICT" for a, _ in plan):
+        return refuse("a server with the same name but a different config is already in the file; nothing changed")
+    if dry:
+        print("dry run: nothing changed")
+        return 0
+    removes = [n for a, n in plan if a in ("park", "remove")]
+    adds = {n: prof[n] for a, n in plan if a == "add"}
+    if not removes and not adds:
+        print("nothing to do")
+        return 0
+    if verb == "park":
+        saved = dict(prof)
+        for n in removes:
+            saved[n] = cur[n]
+        save_profile(profile, saved)
+        again = load_profile(profile)
+        for n in removes:
+            if norm(again.get(n)) != norm(saved[n]):
+                print("FAILED: the profile file does not hold %s after saving; the file was not touched" % n)
+                return 1
+    rc = ft.apply(removes, adds, expect={n: cur[n] for n in removes})
+    if rc == 0:
+        for n in removes:
+            print("  %s %s" % ("parked" if verb == "park" else "removed", n))
+        for n in adds:
+            print("  added %s" % n)
+    return rc
+
+
+def file_list(ft):
+    try:
+        raw, fmt, obj, cur = ft.load()
+    except Refusal as e:
+        return refuse(str(e))
+    d = profile_dir()
+    files = sorted(d.glob("*.json")) if d.exists() else []
+    print("file %s: %d servers" % (ft.path, len(cur)))
+    for f in files:
+        prof = load_profile(f.stem)
+        states = ["%s=%s" % (n, "CONFLICT" if n in cur and norm(cur[n]) != norm(prof[n]) else "on" if n in cur else "parked") for n in sorted(prof)]
+        print("profile %-12s %s" % (f.stem, " ".join(states)))
+    if not files:
+        print("no profiles yet")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="mcp-profile", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    lp = sub.add_parser("list")
+    lp.add_argument("--file", help="a JSON file with an mcpServers table, instead of user scope")
+    lp.add_argument("--section", default="mcpServers", help="the key that holds the servers in that file")
+    for name in ("park", "on", "off"):
+        p = sub.add_parser(name)
+        p.add_argument("-n", "--dry-run", action="store_true")
+        p.add_argument("--file", help="a JSON file with an mcpServers table, instead of user scope")
+        p.add_argument("--section", default="mcpServers", help="the key that holds the servers in that file")
+        p.add_argument("profile")
+        if name == "park":
+            p.add_argument("servers", nargs="+")
+    a = ap.parse_args(argv)
+    if a.section != "mcpServers" and not a.file:
+        return refuse("--section needs --file")
+    if not SECTION_RE.match(a.section):
+        return refuse("section names are plain words")
+    ft = FileTarget(a.file, a.section) if a.file else None
+    if a.cmd == "list":
+        return cmd_list() if ft is None else file_list(ft)
+    if not PROFILE_RE.match(a.profile):
+        return refuse("profile names are lower-case letters, digits and dashes")
+    if a.cmd == "park":
+        bad = [s for s in a.servers if not SERVER_RE.match(s)]
+        if bad:
+            return refuse("not a plain server name: %s" % ", ".join(bad))
+        return cmd_park(a.profile, a.servers, a.dry_run) if ft is None else file_cmd("park", a.profile, a.servers, a.dry_run, ft)
+    if ft is not None:
+        return file_cmd(a.cmd, a.profile, None, a.dry_run, ft)
+    return cmd_on(a.profile, a.dry_run) if a.cmd == "on" else cmd_off(a.profile, a.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

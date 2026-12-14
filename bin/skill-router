@@ -1,0 +1,668 @@
+#!/usr/bin/env node
+/**
+ * skill-router: operator CLI for the skill routing hook. Linked as ~/.local/bin/skill-router.
+ * Docs: ~/reports/stack-review-20261124/ROUTING.md
+ *
+ *   skill-router validate [--table FILE]       check the route table and that every named skill exists
+ *   skill-router try --prompt "text"           show which routes a made-up event fires and the exact text that would be injected
+ *   skill-router try --kind post|fail|pre --tool Bash --command "..." --output "..." [--path FILE]
+ *   skill-router try --prompt "text" --judge    also ask the judge model (a real request, your words redacted); without --judge the network is not touched
+ *   skill-router judge [on|off]                show the judge, or switch it off or back on (the table's judge block stays as it is)
+ *   skill-router mode [off|shadow|inject]      show or set the mode (shadow = decide and log, say nothing)
+ *   skill-router status [--hours N]            ledger summary, errors, hook registration, and what the agent did after each nudge
+ *   skill-router enable|disable [--apply]      register or remove the hook in settings.json (dry run unless --apply; backs up first)
+ *   skill-router pool [--dry-run]              build the pool of our own skills that the table's `match` block ranks (a cache; safe to delete)
+ *
+ * Environment overrides (used by the tests): SKILL_ROUTER_SETTINGS, SKILL_ROUTER_TABLE, SKILL_ROUTER_STATE, SKILL_ROUTER_MODE_FILE.
+ */
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { StringDecoder } = require('string_decoder');
+
+const HOME = os.homedir();
+const R = require(path.join(HOME, '.claude/scripts/lib/skill-router.cjs'));
+const HOOK = path.join(__dirname, '..', 'hooks', 'skill-router.cjs');
+const SETTINGS = process.env.SKILL_ROUTER_SETTINGS || path.join(HOME, '.claude/settings.json');
+const BACKUPS = process.env.SKILL_ROUTER_BACKUPS || path.join(HOME, '.claude/backups');
+const PROJECTS = process.env.SKILL_ROUTER_PROJECTS || path.join(HOME, '.claude/projects');
+const P = R.pathsFor();
+const MARK = 'skill-router.cjs';
+// Events verified to deliver additionalContext to the model (reports/stack-review-20261124/evidence/skill-router-e2e.py).
+const REGISTRATIONS = [
+  { event: 'PostToolUse', matcher: 'Bash|Edit|Write|MultiEdit' },
+  { event: 'PostToolUseFailure', matcher: 'Bash|Edit|Write|MultiEdit' },
+  { event: 'UserPromptSubmit', matcher: null },
+];
+
+const poolLib = () => require(path.join(HOME, '.claude/scripts/lib/skill-pool.cjs'));
+// The same ranker the hook uses for the match route: the pool file ranked with the shared skill ranker. null when there is no pool.
+function poolRanker(cwd) {
+  const l = poolLib().loadPool(P.pool);
+  if (!l || !l.pool.length) return null;
+  const S = require(path.join(HOME, '.claude/scripts/lib/skill-index.cjs'));
+  // Whether a plugin is enabled is read when asked, as the hook does: the pool is a cache.
+  const files = R.settingsFilesFor(cwd);
+  return (intent, k) => poolLib().refreshPluginState(poolLib().rankPool(l.pool, intent, k, S.rankSkills), files);
+}
+
+const flag = (args, name) => { const i = args.indexOf(name); return i >= 0 && i + 1 < args.length ? args[i + 1] : null; };
+const has = (args, name) => args.includes(name);
+const out = (s = '') => process.stdout.write(s + '\n');
+const die = (s, code = 2) => { process.stderr.write(s + '\n'); process.exit(code); };
+
+function readJson(file, what) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return die(`cannot read ${what} ${file}: ${e.message}`); }
+}
+
+// description: from a SKILL.md frontmatter, one-line or folded block.
+function frontmatterDescription(file) {
+  let txt;
+  try { txt = fs.readFileSync(file, 'utf8'); } catch { return ''; }
+  const m = txt.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return '';
+  const lines = m[1].split(/\r?\n/);
+  const i = lines.findIndex(l => /^description:/.test(l));
+  if (i < 0) return '';
+  let v = lines[i].replace(/^description:\s*/, '').trim();
+  if (/^[>|][-+]?$/.test(v)) {
+    const parts = [];
+    for (let j = i + 1; j < lines.length && /^\s/.test(lines[j]); j++) parts.push(lines[j].trim());
+    v = parts.join(' ');
+  }
+  return v.replace(/^["']|["']$/g, '');
+}
+
+// ─── validate ────────────────────────────────────────────────────────────────
+
+async function cmdValidate(args) {
+  const tablePath = flag(args, '--table') || P.table;
+  const compiled = R.compileTable(readJson(tablePath, 'route table'));
+  let problems = compiled.errors.length;
+  out(`table:  ${tablePath}`);
+  out(`routes: ${compiled.routes.length} compiled, ${compiled.errors.length} rejected`);
+  out(`exclusions: ${compiled.exclude.cwd.length} working-directory, ${compiled.exclude.prompt.length} prompt, ${compiled.exclude.command.length} command`);
+  const cue = compiled.cue;
+  if (!cue) out('cue:    none');
+  else {
+    const there = !cue.command || R.commandOnPath(cue.command);
+    if (!there) problems++;
+    out(`cue:    ${cue.id}${cue.command ? ` -> ${cue.command}` : ''}  [${[...cue.on].join(',')}${cue.on.has('prompt') ? `, first prompt of ${cue.minWords}+ words` : ''}]${there ? '' : `   MISSING: ${cue.command} is not on PATH or in ~/.local/bin`}`);
+  }
+  const mt = compiled.match;
+  if (!mt) out('match:  none');
+  else {
+    out(`match:  ${mt.id} (${[...mt.on].join(',')}, ${mt.minWords}+ words, score >= ${mt.minScore}, up to ${mt.maxPerSession} per session)`);
+    // Only when the table uses them, so a table that does not prints exactly what it always did.
+    const more = [mt.inject === 'body' ? `injects the skill text${mt.bodyMinScore !== null ? ` from score ${mt.bodyMinScore}` : ''}, up to ${mt.injectMax} characters` : null, mt.pluginSkills ? `plugin skills at score >= ${mt.pluginMinScore}` : null].filter(Boolean);
+    if (more.length) out(`        ${more.join('; ')}`);
+    const l = poolLib().loadPool(P.pool);
+    if (!l) { problems++; out(`pool:   MISSING ${P.pool} (run: skill-router pool)`); }
+    else {
+      const age = Math.round((Date.now() - Date.parse(l.generated)) / 3600e3);
+      out(`pool:   ${l.pool.length} skills, built ${l.generated}${Number.isFinite(age) ? ` (${age} h ago${age > 72 ? '; run: skill-router pool' : ''})` : ''}`);
+    }
+  }
+  const jc = compiled.judge;
+  if (jc && jc.mode !== 'inject') out(`judge:  off (the table's judge block says mode ${jc.mode})`);
+  else if (jc) {
+    out(`judge:  ${jc.model} at ${jc.endpoint} (${jc.mode}; asks when a skill scores ${jc.floors.skill}+ or a plugin skill ${jc.floors.plugin}+${jc.acceptScore > 0 ? `, never when one of ours scores ${jc.acceptScore}+` : ''}; picks at none <= ${jc.pickMaxNone}, drops the ranker's match at none >= ${jc.vetoMinNone}; ${jc.timeoutMs} ms)`);
+    const probe = await probeModel(jc);
+    if (!probe.reachable) { problems++; out(`        UNREACHABLE: ${jc.endpoint} did not answer GET /api/tags (${probe.error}); until it does the router uses the word ranker alone`); }
+    else if (!probe.has) { problems++; out(`        MODEL ${jc.model} NOT FOUND on ${jc.endpoint} (it has: ${probe.names.join(', ') || 'nothing'})`); }
+    else out('        reachable, model present');
+    // The tool-turn judge (lib/skill-toolturn.cjs): the same model, asked in the background about the agent's own work. Nothing is printed for a table without one.
+    const jt = jc.tools;
+    if (jt && jt.mode === 'off') out("tools:  tool-turn judge off (the tools block says mode off)");
+    else if (jt) out(`tools:  tool-turn judge ${jt.mode}: asks about the last ${jt.steps} steps at most every ${jt.minIntervalS} s (up to ${jt.backoffMaxS} s after repeated nones), at most ${jt.maxAsks} times a session; offers up to ${jt.maxNudges} skills a session as ${jt.inject === 'body' ? 'text' : 'a pointer'}; floors skill ${jt.floors.skill}, plugin ${jt.floors.plugin}; waits ${Math.min(jt.timeoutMs, R.TOOLS_MAX_MS)} ms for an answer${jt.timeoutMs > R.TOOLS_MAX_MS ? ` (the block says ${jt.timeoutMs}, capped at ${R.TOOLS_MAX_MS})` : ''}`);
+  }
+  for (const e of compiled.errors) out(`  REJECTED  ${e}`);
+  out();
+  for (const r of compiled.routes) {
+    if (r.kind === 'mcp') {
+      // An MCP route is valid only if every tool it names is in the tool index (a nudge must never point at a tool nobody can load).
+      const missing = r.mcp.filter(n => !R.toolsKnown([n]));
+      if (missing.length) { problems++; out(`  MISSING   ${r.id.padEnd(20)} not in the tool index: ${missing.join(', ')} (run: capability-refresh)`); continue; }
+      out(`  ok        ${r.id.padEnd(20)} ${`mcp, ${r.mcp.length} tool${r.mcp.length === 1 ? '' : 's'}`.padEnd(38)} [${[...r.on].join(',')}]  ${r.mcp.map(n => n.replace(/^mcp__/, '')).join(', ').slice(0, 90)}`);
+      continue;
+    }
+    const p = R.skillPath(r.skill);
+    if (!p) { problems++; out(`  MISSING   ${r.id.padEnd(20)} skill not found: ${r.skill}`); continue; }
+    const d = frontmatterDescription(p).replace(/\s+/g, ' ').slice(0, 90);
+    let note = '';
+    if (r.inject === 'body') {
+      // A route that injects the skill's text must fit the limit, or it silently falls back to the one-line pointer.
+      const b = R.skillBody(r.skill);
+      const max = compiled.limits.inject_max_chars;
+      const fits = !!b && b.text.length > 0 && b.text.length <= max;
+      if (!fits) problems++;
+      note = fits ? `  [injects the text: ${b.text.length} of ${max} characters]` : `  [inject:body TOO LONG, falls back to the pointer: ${b ? b.text.length : 'unreadable'} > ${max}]`;
+    }
+    out(`  ok        ${r.id.padEnd(20)} ${r.skill.padEnd(38)} [${[...r.on].join(',')}]  ${d}${note}`);
+  }
+  out(`\nlimits: ${JSON.stringify(compiled.limits)}`);
+  out(problems ? `\n${problems} problem(s)` : '\nall routes valid');
+  process.exit(problems ? 1 : 0);
+}
+
+// ─── try ─────────────────────────────────────────────────────────────────────
+
+async function cmdTry(args) {
+  const kind = flag(args, '--kind') || (flag(args, '--prompt') !== null ? 'prompt' : 'post');
+  const names = { pre: 'PreToolUse', post: 'PostToolUse', fail: 'PostToolUseFailure', prompt: 'UserPromptSubmit' };
+  if (!names[kind]) die('--kind is one of: pre, post, fail, prompt');
+  const input = { hook_event_name: names[kind], session_id: 'try', cwd: flag(args, '--cwd') || '', tool_name: kind === 'prompt' ? '' : (flag(args, '--tool') || 'Bash') };
+  if (kind === 'prompt') input.prompt = flag(args, '--prompt') || '';
+  else {
+    input.tool_input = { command: flag(args, '--command') || '', file_path: flag(args, '--path') || '' };
+    const o = flag(args, '--output') || '';
+    if (kind === 'fail') input.error = o; else input.tool_response = { stdout: o };
+  }
+  const compiled = R.compileTable(readJson(P.table, 'route table'));
+  const ev = R.normalizeEvent(input);
+  const matched = R.matchRoutes(compiled, ev);
+  out(`event:   ${kind}${ev.tool ? ' ' + ev.tool : ''}`);
+  out(`matches: ${matched.length ? matched.map(r => `${r.id} -> ${r.skill}`).join(', ') : 'none'}`);
+  // A match knows the file it ranked (a plugin skill cannot be found by name alone); a route knows only the name. Same as the hook.
+  const deps = { skillExists: (s, p) => (p ? R.fileExists(p) : R.skillPath(s) !== null), skillPath: s => R.skillPath(s), skillBody: (s, p) => (p ? R.skillBodyAt(p) : R.skillBody(s)), toolsExist: n => R.toolsKnown(n), commandExists: c => R.commandOnPath(c) };
+  const ranker = compiled.match ? poolRanker(flag(args, '--cwd') || '') : null;
+  if (ranker) deps.rankPool = ranker;
+  if (kind === 'prompt' && compiled.match) {
+    const intent = poolLib().intentOf(input.prompt);
+    const cands = ranker ? ranker(intent, 3) : [];
+    out(`match:   ${ranker ? (cands.length ? cands.map(c => `${c.key || c.name} (${c.score}${c.plugin ? ', plugin' : ''})`).join(', ') : 'no candidates') : 'no pool (run: skill-router pool)'}   [speaks at ${compiled.match.minScore}+ with ${compiled.match.minWords}+ of your words; you typed ${intent.split(/\s+/).filter(Boolean).length}]`);
+  }
+  // The judge: only on request, because it is a real request to the model. A manual try never touches the breaker's health file.
+  if (kind === 'prompt' && compiled.judge) {
+    if (compiled.judge.mode !== 'inject') out(`judge:   off (the table's judge block says mode ${compiled.judge.mode})`);
+    else if (!has(args, '--judge')) out(`judge:   not asked (add --judge to ask the model; it sends a real request, your words redacted, to ${compiled.judge.endpoint})`);
+    else if (!ranker) out('judge:   not asked (no pool: run skill-router pool)');
+    else {
+      const io = { fetch: (u, i) => fetch(u, i), now: Date.now, readHealth: () => null, writeHealth: () => {} };
+      const j = await R.judgePrompt({ compiled, ev, state: {}, deps, io, elapsedMs: 0 });
+      if (!j.judged) out('judge:   not asked (nothing worth choosing between, or the prompt is too short or excluded, or a route speaks)');
+      else {
+        deps.judged = j.judged;
+        const none = j.judged.pNone === null ? '?' : Math.round(j.judged.pNone * 100);
+        const ms = Math.round(j.judged.ms || 0);
+        if (j.judged.action === 'pick') out(`judge:   pick -> ${j.judged.cand.name} (none ${none}%, ${ms} ms)`);
+        else if (j.judged.action === 'veto') out(`judge:   veto (none ${none}%, ${ms} ms)`);
+        else out(`judge:   no verdict (${j.judged.status}${j.judged.pNone === null ? '' : `, none ${none}%`}, ${ms} ms); the word ranker decides`);
+      }
+    }
+  }
+  const res = R.run(input, { mode: 'inject', compiled, state: {}, deps });
+  for (const r of res.rows) out(`decision: ${r.route} ${r.decision}`);
+  if (res.stdout) out(`injected: ${JSON.parse(res.stdout).hookSpecificOutput.additionalContext}`);
+  else out('injected: nothing');
+}
+
+// ─── pool ────────────────────────────────────────────────────────────────────
+
+// Build the pool the table's match block ranks: our own skills, minus command wrappers and denied names (lib/skill-pool.cjs says why).
+function cmdPool(args) {
+  const compiled = R.compileTable(readJson(P.table, 'route table'));
+  if (!compiled.match) die('the route table has no match block: there is nothing to build a pool for');
+  const Pool = poolLib();
+  const index = require(path.join(HOME, '.claude/scripts/lib/skill-index.cjs')).buildSkillIndex();
+  const roots = compiled.match.ownRoots || Pool.DEFAULT_ROOTS;
+  // The plugin tier (the table's plugin_skills): skills of installed plugins, enabled or not, after ours. Their state is read from the user settings.
+  const enabled = compiled.match.pluginSkills ? Pool.readEnabledPlugins(R.settingsFilesFor('')) : {};
+  const { pool, skipped } = Pool.buildPool(index, { own_roots: compiled.match.ownRoots, deny: compiled.match.deny, plugin_skills: compiled.match.pluginSkills, plugin_deny: compiled.match.pluginDeny, tools: compiled.match.tools },
+    { pluginEnabled: (id) => enabled[id] === true, toolIndex: () => { try { return require(path.join(HOME, '.claude/scripts/lib/capability-index.cjs')).loadMcpRecords(process.env).records; } catch { return []; } } });
+  out(`roots:   ${roots.join(', ')}`);
+  out(`index:   ${index.length} skills`);
+  if (has(args, '--dry-run')) out(`pool:    would write ${pool.length} skills to ${P.pool}`);
+  else {
+    Pool.writePool(P.pool, pool, { skipped, roots, index: index.length });
+    out(`pool:    ${pool.length} skills written to ${P.pool}`);
+  }
+  const w = skipped.wrapper;
+  out(`skipped: ${skipped.notOwn} not ours, ${w} command wrapper${w === 1 ? '' : 's'}, ${skipped.denied} denied, ${skipped.dup} duplicate, ${skipped.noDescription} without a description${compiled.match.pluginSkills ? `, ${skipped.pluginDenied} plugin-denied` : ''}`);
+  if (compiled.match.pluginSkills) {
+    const plug = pool.filter(x => x.plugin);
+    out(`plugin skills: ${plug.length} (${plug.filter(x => x.pluginOn === false).length} in plugins that are not enabled)`);
+  }
+  if (compiled.match.tools) {
+    const tl = pool.filter(x => x.kind === 'tool');
+    out(`mcp tools: ${tl.length} (${new Set(tl.map(x => x.server)).size} servers; ${skipped.tools} skipped as down, not callable, gateway-only or shadowed)`);
+  }
+}
+
+// ─── judge ───────────────────────────────────────────────────────────────────
+
+// Is the model there? GET /api/tags lists what the Ollama endpoint serves. The endpoint is the table's, which the library already checked against its
+// allow list, so this never asks a host that was not approved.
+async function probeModel(jc) {
+  try {
+    const res = await fetch(`${jc.endpoint}/api/tags`, { signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return { reachable: false, error: `HTTP ${res.status}` };
+    const d = await res.json();
+    const names = (Array.isArray(d && d.models) ? d.models : []).map(m => String((m && (m.name || m.model)) || '')).filter(Boolean);
+    return { reachable: true, has: names.some(n => n === jc.model || n === `${jc.model}:latest`), names };
+  } catch (e) {
+    return { reachable: false, error: (e && ((e.cause && e.cause.code) || e.name)) || 'no answer' };
+  }
+}
+
+function cmdJudge(args) {
+  const want = args[0];
+  if (want !== undefined && want !== 'on' && want !== 'off') die('usage: skill-router judge [on|off]');
+  if (want === 'off') { fs.mkdirSync(path.dirname(P.judgeModeFile), { recursive: true }); fs.writeFileSync(P.judgeModeFile, 'off\n'); }
+  if (want === 'on') { try { fs.unlinkSync(P.judgeModeFile); } catch { /* it was not off */ } }
+  const jc = R.compileTable(readJson(P.table, 'route table')).judge;
+  if (!jc) { out('judge:   none (the table has no judge block)'); return; }
+  if (R.readJudgeMode(P) === 'off') out(`judge:   off  (switched off by ${P.judgeModeFile} or SKILL_ROUTER_JUDGE; skill-router judge on turns it back on)`);
+  else if (jc.mode !== 'inject') out(`judge:   off  (the table's judge block says mode ${jc.mode})`);
+  else out(`judge:   on  (table: ${jc.mode}; ${jc.model} at ${jc.endpoint}; it only runs while the router is in inject mode, now ${R.readMode(P)})`);
+}
+
+// ─── mode ────────────────────────────────────────────────────────────────────
+
+function cmdMode(args) {
+  const want = args[0];
+  if (!want) { out(`${R.readMode(P)}   (file ${P.modeFile}; the env var SKILL_ROUTER_MODE overrides it)`); return; }
+  if (!R.MODES.has(want)) die('mode is one of: off, shadow, inject');
+  fs.mkdirSync(path.dirname(P.modeFile), { recursive: true });
+  fs.writeFileSync(P.modeFile, want + '\n');
+  out(`mode set to ${want}`);
+}
+
+// ─── settings.json registration ──────────────────────────────────────────────
+
+const hookCommand = () => `node "${HOOK}"`;
+const isOurs = h => String((h && h.command) || '').includes(MARK);
+
+function planSettings(settings, action) {
+  const s = JSON.parse(JSON.stringify(settings));
+  s.hooks = s.hooks || {};
+  const changes = [];
+  if (action === 'enable') {
+    for (const reg of REGISTRATIONS) {
+      const list = s.hooks[reg.event] = s.hooks[reg.event] || [];
+      if (list.some(g => (g.hooks || []).some(isOurs))) { changes.push(`${reg.event}: already registered, left alone`); continue; }
+      const hooks = [{ type: 'command', command: hookCommand(), timeout: 3 }];
+      const group = reg.matcher ? { matcher: reg.matcher, hooks } : { hooks };   // matcher first, like every existing entry
+      list.push(group);
+      changes.push(`${reg.event}: add${reg.matcher ? ` (matcher ${reg.matcher})` : ''}`);
+    }
+  } else {
+    for (const ev of Object.keys(s.hooks)) {
+      let removed = 0;
+      s.hooks[ev] = (s.hooks[ev] || []).map(g => {
+        const kept = (g.hooks || []).filter(h => !isOurs(h));
+        removed += (g.hooks || []).length - kept.length;
+        return { ...g, hooks: kept };
+      }).filter(g => (g.hooks || []).length);
+      if (removed) changes.push(`${ev}: removed ${removed}`);
+      if (removed && !s.hooks[ev].length) delete s.hooks[ev];   // enable followed by disable must give back the original file
+    }
+    if (!changes.length) changes.push('nothing to remove');
+  }
+  return { settings: s, changes };
+}
+
+function serialize(obj, original) {
+  const m = original.match(/^( +)"/m);
+  return JSON.stringify(obj, null, m ? m[1].length : 2) + (original.endsWith('\n') ? '\n' : '');
+}
+
+function cmdToggle(action, args) {
+  const original = fs.readFileSync(SETTINGS, 'utf8');
+  let parsed;
+  try { parsed = JSON.parse(original); } catch (e) { return die(`settings file is not valid JSON: ${e.message}`); }
+  if (serialize(parsed, original) !== original) die('settings.json does not round-trip byte for byte, so a structured edit would reformat unrelated lines. Not touching it.');
+  const plan = planSettings(parsed, action);
+  const next = serialize(plan.settings, original);
+  out(`${action} ${has(args, '--apply') ? '(applying)' : '(dry run; add --apply to write)'}  file: ${SETTINGS}`);
+  for (const c of plan.changes) out(`  ${c}`);
+  if (next === original) { out('no change to the file'); return; }
+  const tmp = `${SETTINGS}.skill-router.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, next);
+  const d = spawnSync('diff', ['-u', SETTINGS, tmp], { encoding: 'utf8' });
+  out((d.stdout || '').split('\n').slice(0, 60).join('\n'));
+  if (!has(args, '--apply')) { fs.unlinkSync(tmp); out(`\nmode would be: ${R.readMode(P)}   (change with: skill-router mode off|shadow|inject)`); return; }
+  try { JSON.parse(fs.readFileSync(tmp, 'utf8')); } catch (e) { fs.unlinkSync(tmp); return die(`refusing to write: result is not valid JSON (${e.message})`); }
+  fs.mkdirSync(BACKUPS, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
+  const backup = path.join(BACKUPS, `settings.json.${stamp}.pre-skill-router-${action}`);
+  fs.copyFileSync(SETTINGS, backup);
+  fs.renameSync(tmp, SETTINGS);
+  JSON.parse(fs.readFileSync(SETTINGS, 'utf8'));
+  out(`\ndone. backup: ${backup}`);
+  out(`undo:  cp ${backup} ${SETTINGS}   (or: skill-router ${action === 'enable' ? 'disable' : 'enable'} --apply)`);
+  if (action === 'enable') out(`mode:  ${R.readMode(P)}. Observed on Claude Code 2.1.331: a session that was already open picked the hook up on its next tool call. Immediate stop: skill-router mode off.`);
+  else out(`mode:  ${R.readMode(P)}. Whether open sessions drop the hook at once is unverified; skill-router mode off silences it immediately.`);
+}
+
+// ─── status ──────────────────────────────────────────────────────────────────
+
+function readLedger(cut) {
+  let text = '';
+  try { text = fs.readFileSync(P.ledger, 'utf8'); } catch { return []; }
+  const rows = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r && Date.parse(r.ts) >= cut) rows.push(r);
+  }
+  return rows;
+}
+
+// What the judge was asked, newest window only (counts and names; never a word you typed). The rotated file is read too.
+function readJudgeLog(cut) {
+  const rows = [];
+  for (const f of [P.judgeLog + '.1', P.judgeLog]) {
+    let text = '';
+    try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (r && Date.parse(r.ts) >= cut) rows.push(r);
+    }
+  }
+  return rows;
+}
+
+// The transcript of a long session can pass 600 MB, which is more than one JavaScript string can hold (about 512 MB), so it is read in chunks and handed out
+// one line at a time (Nov 25 2026: `status` threw ERR_STRING_TOO_LONG on a 672 MB session). The result can be walked again for every nudge of the session. A line
+// over MAX_LINE is skipped whole and the next line is read normally: real transcript lines are tool calls and their results, a few MB at most. Both sizes can be
+// shrunk through the environment so the tests do not need a huge file.
+const READ_CHUNK = Math.max(16, Number(process.env.SKILL_ROUTER_READ_CHUNK) || 8 * 1024 * 1024);
+const MAX_LINE = Math.max(16, Number(process.env.SKILL_ROUTER_MAX_LINE) || 32 * 1024 * 1024);
+
+function* readLines(file) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return; }
+  try {
+    const decoder = new StringDecoder('utf8');
+    const buf = Buffer.allocUnsafe(READ_CHUNK);
+    let carry = '';           // the start of a line that continues in the next chunk
+    let skipping = false;     // inside a line that is over MAX_LINE: drop it up to the next newline
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, READ_CHUNK, null);
+      if (n === 0) break;
+      const text = decoder.write(buf.subarray(0, n));
+      let start = 0;
+      for (let nl = text.indexOf('\n'); nl !== -1; nl = text.indexOf('\n', start)) {
+        if (!skipping) {
+          const line = carry + text.slice(start, nl);
+          if (line.length <= MAX_LINE) yield line;
+        }
+        carry = ''; skipping = false; start = nl + 1;
+      }
+      if (!skipping) {
+        carry += text.slice(start);
+        if (carry.length > MAX_LINE) { carry = ''; skipping = true; }
+      }
+    }
+    carry += decoder.end();
+    if (!skipping && carry && carry.length <= MAX_LINE) yield carry;      // a last line with no newline after it
+  } finally { fs.closeSync(fd); }
+}
+const lazyLines = (file) => ({ [Symbol.iterator]: () => readLines(file) });
+
+function findTranscript(session) {
+  try {
+    for (const d of fs.readdirSync(PROJECTS)) {
+      const f = path.join(PROJECTS, d, session + '.jsonl');
+      if (fs.existsSync(f)) return f;
+    }
+  } catch { /* none */ }
+  return null;
+}
+
+// Did the agent load the skill after the nudge? Only a tool CALL counts (R.lineLoadsSkill): the nudge text, a skill-find listing and the
+// assistant's own paraphrase of either all mention the skill path, which would make every nudge look followed.
+// Did the agent act on an MCP nudge? Calling one of its tools, or loading its schema with ToolSearch, after the nudge counts.
+function toolActedAfter(lines, names, afterMs) {
+  for (const line of lines) {
+    if (!line.includes('"tool_use"') || !names.some(n => line.includes(n))) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    const t = Date.parse(o.timestamp);
+    if (!(t > afterMs)) continue;
+    const content = o.message && o.message.content;
+    for (const b of Array.isArray(content) ? content : []) {
+      if (!b || b.type !== 'tool_use') continue;
+      if (names.includes(b.name) || (b.name === 'ToolSearch' && names.some(n => JSON.stringify(b.input || {}).includes(n)))) return true;
+    }
+  }
+  return false;
+}
+
+function loadedAfter(lines, skill, afterMs) {
+  const esc = skill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`"skill":"(?:[^"]*:)?${esc}"|/${esc}/SKILL\\.md`);
+  for (const line of lines) {
+    if (!R.lineLoadsSkill(line, re)) continue;
+    const m = line.match(/"timestamp":"([^"]+)"/);
+    if (m && Date.parse(m[1]) > afterMs) return true;
+  }
+  return false;
+}
+
+// Did the agent name the skill in one of its next NAMING_WINDOW text replies after the match? The match text asks the agent to say what it took from the skill
+// or why it does not apply, so this is the measurable trace of "it used what it was given". Only the agent's own text counts: a user line, a tool result, the
+// text the hooks inject (all of which name the skill), a thinking block, a tool call and a subagent's sidechain do not. A name inside a longer name (`x-foo`,
+// `foo-v2`) is not the name. Returns true / false, or null when there is no text reply after the match to read yet (nothing to judge).
+const NAMING_WINDOW = 4;
+function namedInReplies(lines, skill, afterMs) {
+  const esc = skill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![\\w-])${esc}(?![\\w-])`);
+  let seen = 0;
+  for (const line of lines) {
+    if (!line.includes('"assistant"')) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    if (!o || o.type !== 'assistant' || o.isSidechain || !(Date.parse(o.timestamp) > afterMs)) continue;
+    const content = o.message && o.message.content;
+    const text = (Array.isArray(content) ? content : []).filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n');
+    if (!text) continue;
+    seen++;
+    if (re.test(text)) return true;
+    if (seen >= NAMING_WINDOW) return false;
+  }
+  return seen ? false : null;
+}
+
+// The skill-find log (one JSON row per search: time, session, word count, top result; never the query), current file and the rotated one.
+function findLogRows(cut) {
+  const dir = process.env.SKILL_FIND_STATE || path.join(HOME, '.local/state/skill-find');
+  const rows = [];
+  for (const f of [path.join(dir, 'ledger.jsonl.1'), path.join(dir, 'ledger.jsonl')]) {
+    let text = '';
+    try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (r && Date.parse(r.ts) >= cut) rows.push(r);
+    }
+  }
+  return rows;
+}
+
+// What counts as a substantial session. The router saves a session's state only when it had something to record, so `calls` there is a floor, not a count: the
+// three sessions that reached the nudge cap showed 6 to 8 events and one of them had thousands (Nov 25). A transcript over this size says "real work" without
+// reading it; a session start alone is about 1.4 MB here, from the context the hooks inject.
+const SUBSTANTIAL_BYTES = Number(process.env.SKILL_ROUTER_SUBSTANTIAL_BYTES) || 3 * 1024 * 1024;
+const fmtSize = (n) => (n >= 1048576 ? `${Math.round(n / 1048576)} MB` : `${Math.round(n / 1024)} KB`);
+function sessionEvents(session) {
+  const calls = R.loadState(P, session).calls | 0;
+  const f = findTranscript(session);
+  let size = 0;
+  if (f) { try { size = fs.statSync(f).size; } catch { /* unreadable: the saved count stands */ } }
+  return size >= SUBSTANTIAL_BYTES ? Math.max(calls, R.SUBSTANTIAL) : calls;
+}
+
+// Did the cue work? Cued sessions joined with the skill-find log by session id, counting only searches made AFTER the cue.
+function cueLines(cue, rows, hours, cut) {
+  const e = R.cueEffect(cue, rows, cue.command ? findLogRows(cut) : [], sessionEvents);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const when = [...cue.on].map(k => k === 'prompt' ? `first prompt of ${cue.minWords}+ words` : `first ${k} event`).join(' or ');
+  const label = `cue:     ${cue.id}${cue.command ? ` -> ${cue.command}` : ''}, ${when}: `;
+  const pad = '         ';
+  const lines = [];
+  if (e.cued) {
+    lines.push(`${label}sent to ${plural(e.cued, 'session')} in the last ${hours} h (${e.substantial} substantial: ${R.SUBSTANTIAL}+ hooked events or a transcript over ${fmtSize(SUBSTANTIAL_BYTES)})`);
+    if (cue.command) {
+      const pct = e.substantial ? Math.round(100 * e.followedSubstantial / e.substantial) : 0;
+      lines.push(`${pad}after the cue, ${cue.command} called in ${e.followedSubstantial} of ${e.substantial} substantial sessions (${pct}%), ${e.followed} of ${e.cued} sessions overall`);
+    }
+  } else lines.push(`${label}not sent in the last ${hours} h`);
+  if (cue.command && (e.cued || e.findCalls)) lines.push(`${pad}${cue.command} in the window: ${plural(e.findCalls, 'call')} in ${plural(e.findSessions, 'session')} (${e.findUncued} never cued)`);
+  if (e.shadow) lines.push(`${pad}would have cued ${plural(e.shadow, 'session')} (shadow mode: decisions only, nothing was said)`);
+  if (e.missing) lines.push(`${pad}NOT SENT in ${plural(e.missing, 'session')}: ${cue.command} is not installed (run: skill-router validate)`);
+  return lines;
+}
+
+function cmdStatus(args) {
+  const hours = Number(flag(args, '--hours') || 24);
+  const cut = Date.now() - hours * 3600e3;
+  out(`mode:    ${R.readMode(P)}`);
+  let registered = 'unknown (settings unreadable)';
+  try {
+    const s = JSON.parse(fs.readFileSync(SETTINGS, 'utf8'));
+    const on = REGISTRATIONS.filter(r => (((s.hooks || {})[r.event]) || []).some(g => (g.hooks || []).some(isOurs))).map(r => r.event);
+    registered = on.length ? on.join(', ') : 'NOT registered (nothing runs; enable with: skill-router enable --apply)';
+  } catch { /* keep default */ }
+  out(`hook:    ${registered}`);
+  const compiled = R.compileTable(readJson(P.table, 'route table'));
+  out(`table:   ${compiled.routes.length} routes${compiled.errors.length ? `, ${compiled.errors.length} REJECTED (run: skill-router validate)` : ''}`);
+  const rows = readLedger(cut);
+  out(`ledger:  ${rows.length} decisions in the last ${hours} h`);
+  const by = {};
+  for (const r of rows) {
+    if (compiled.cue && r.route === compiled.cue.id) continue;   // the cue is reported on its own below, not as a route
+    const k = by[r.route] = by[r.route] || { fire: 0, 'suppressed-used': 0, 'suppressed-cap': 0, 'skill-missing': 0, 'tool-missing': 0, sessions: new Set() };
+    k[r.decision] = (k[r.decision] || 0) + 1;
+    if (r.decision === 'fire') k.sessions.add(r.session);
+  }
+  if (Object.keys(by).length) {
+    out('  route                 fire  sessions  used  capped  missing');
+    for (const [id, k] of Object.entries(by).sort((a, b) => b[1].fire - a[1].fire)) {
+      out(`  ${id.padEnd(21)} ${String(k.fire).padStart(4)}  ${String(k.sessions.size).padStart(8)}  ${String(k['suppressed-used']).padStart(4)}  ${String(k['suppressed-cap']).padStart(6)}  ${String(k['skill-missing'] + k['tool-missing']).padStart(7)}`);
+    }
+  }
+  const injected = rows.filter(r => r.decision === 'fire' && r.injected && r.route !== 'tool-turn');     // the tool-turn judge has its own line below
+  const tally = { skill: [0, 0], mcp: [0, 0], match: [0, 0] };          // [seen, followed]
+  const naming = [0, 0];                                                  // matches that carried text: [replies could be read, agent named the skill]
+  const pct = (a) => (a[0] ? Math.round(100 * a[1] / a[0]) : 0);
+  if (injected.length) {
+    const cache = new Map();
+    const linesOf = (session) => { if (!cache.has(session)) { const f = findTranscript(session); cache.set(session, f ? lazyLines(f) : null); } return cache.get(session); };
+    let bodies = 0;
+    for (const r of injected.slice(-100)) {
+      // A match that carried the skill's text: did the agent name the skill in its next replies? (A subagent's replies are not in this transcript.)
+      if (r.kind === 'match' && (r.form === 'body' || r.form === 'body-cut') && !r.agent && typeof r.skill === 'string' && r.skill) {
+        const replies = linesOf(r.session);
+        const named = replies ? namedInReplies(replies, r.skill, Date.parse(r.ts)) : null;
+        if (named !== null) { naming[0]++; if (named) naming[1]++; }
+      }
+      if (r.form === 'body') { bodies++; continue; }        // the skill's text itself went out: there is nothing left to "load"
+      const lines = linesOf(r.session);
+      if (!lines) continue;
+      const kind = r.kind === 'mcp' ? 'mcp' : r.kind === 'match' ? 'match' : 'skill';
+      tally[kind][0]++;
+      if (kind === 'mcp' ? toolActedAfter(lines, Array.isArray(r.tools) ? r.tools : [], Date.parse(r.ts)) : loadedAfter(lines, r.skill, Date.parse(r.ts))) tally[kind][1]++;
+    }
+    out(`effect:  ${tally.skill[1]} of ${tally.skill[0]} injected nudges were followed by the agent loading that skill (${pct(tally.skill)}%; measured organic baseline is about 16%)`);
+    if (tally.mcp[0]) out(`         ${tally.mcp[1]} of ${tally.mcp[0]} injected MCP-tool nudges were followed by loading or calling one of the tools (${pct(tally.mcp)}%)`);
+    if (bodies) out(`         ${bodies} skill${bodies === 1 ? '' : 's'} injected as full text (already in context, so a later load cannot measure it; read those sessions to judge)`);
+  } else if (R.readMode(P) === 'inject') {
+    out('effect:  no injected nudges in this window yet (once there are, it measures what the agent did after each one)');
+  } else {
+    out('effect:  no injected nudges in this window (shadow mode records decisions but says nothing)');
+  }
+  if (compiled.match) {
+    const id = compiled.match.id;
+    const mine = rows.filter(r => r.route === id);
+    const fires = mine.filter(r => r.decision === 'fire');
+    const sess = new Set(fires.map(r => r.session));
+    const vetoes = mine.filter(r => r.decision === 'judge-veto').length;
+    const byJudge = fires.filter(r => r.via === 'judge').length;
+    const quiet = mine.length - fires.length - vetoes;
+    const sent = (form) => fires.filter(r => r.injected && r.form === form).length;
+    const whole = sent('body'), cut = sent('body-cut'), pointers = sent('pointer');
+    const withText = whole + cut + pointers > 0;          // the table sends skill text: say how often it did, and what came of it
+    const parts = [`${fires.length} fired in ${sess.size} session${sess.size === 1 ? '' : 's'}${fires.length && !fires.some(r => r.injected) ? ' (shadow: said nothing)' : ''}`];
+    if (byJudge) parts.push(`${byJudge} chosen by the judge`);
+    if (vetoes) parts.push(`${vetoes} dropped by the judge`);
+    if (withText) {
+      parts.push(`text went out in ${whole + cut} (${whole} whole, ${cut} cut)${pointers ? `; pointer only in ${pointers}` : ''}`);
+      if (naming[0]) parts.push(`the agent named the skill in its next replies in ${naming[1]} of ${naming[0]} (${pct(naming)}%)`);
+    }
+    if (tally.match[0]) parts.push(`${withText ? 'for pointers and cut texts, ' : ''}the agent then loaded the skill in ${tally.match[1]} of ${tally.match[0]} (${pct(tally.match)}%)`);
+    else if (!naming[0]) parts.push('follow-through not measurable yet');
+    if (quiet) parts.push(`${quiet} suppressed or missing`);
+    out(`match:   ${id} -> ${parts.join('; ')}`);
+  }
+  if (compiled.judge) {
+    const jc = compiled.judge;
+    if (R.readJudgeMode(P) === 'off') out('judge:   switched off (skill-router judge on turns it back on)');
+    else if (jc.mode !== 'inject') out(`judge:   ${jc.model} (${jc.mode}): the table's judge block is off`);
+    else {
+      const jr = readJudgeLog(cut).filter(r => r.event !== 'tools');          // the tool-turn judge writes its own rows to the same log
+      const asked = jr.filter(r => r.status !== 'breaker');
+      if (!jr.length) out(`judge:   ${jc.model} (${jc.mode}): not asked in the last ${hours} h`);
+      else {
+        const ms = asked.map(r => Number(r.ms) || 0).filter(x => x > 0).sort((a, b) => a - b);
+        const q = (f) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(ms.length * f))] : 0);
+        const fell = jr.filter(r => r.action === 'fallback');
+        const why = {};
+        for (const r of fell) { const k = (r.status === 'none' || r.status === 'pick') ? 'unsure' : String(r.status); why[k] = (why[k] || 0) + 1; }
+        const whyText = ['breaker', 'timeout', 'error', 'invalid', 'unsure'].filter(k => why[k]).map(k => `${k} ${why[k]}`).join(', ');
+        out(`judge:   ${jc.model} (${jc.mode}): asked ${asked.length} in the last ${hours} h (p50 ${q(0.5)} ms, p90 ${q(0.9)} ms); picked ${jr.filter(r => r.action === 'pick').length}, vetoed ${jr.filter(r => r.action === 'veto').length}, fell back to the word ranker ${fell.length}${whyText ? ` (${whyText})` : ''}`);
+      }
+    }
+  }
+  if (compiled.judge && compiled.judge.tools && compiled.judge.tools.mode !== 'off') {
+    const jt = compiled.judge.tools;
+    if (R.readJudgeMode(P) === 'off') out('tools:   switched off with the judge (skill-router judge on turns it back on)');
+    else {
+      const tr = readJudgeLog(cut).filter(r => r.event === 'tools');
+      const mine = rows.filter(r => r.route === 'tool-turn');
+      if (!tr.length && !mine.length) out(`tools:   tool-turn judge (${jt.mode}): not asked in the last ${hours} h`);
+      else {
+        const asked = tr.filter(r => ['pick', 'none', 'invalid', 'timeout', 'error'].includes(r.status));
+        const ms = asked.map(r => Number(r.ms) || 0).filter(x => x > 0).sort((a, b) => a - b);
+        const q = (f) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(ms.length * f))] : 0);
+        const fires = mine.filter(r => r.decision === 'fire');
+        const sess = new Set(fires.map(r => r.session));
+        const sentText = fires.filter(r => r.injected && (r.form === 'body' || r.form === 'body-cut')).length;
+        const parts = [`asked ${asked.length} in the last ${hours} h (p50 ${q(0.5)} ms, p90 ${q(0.9)} ms)`, `picked ${tr.filter(r => r.action === 'pick').length}`];
+        const failed = asked.filter(r => r.status === 'timeout' || r.status === 'error' || r.status === 'invalid').length;
+        if (failed) parts.push(`${failed} unanswered or unreadable`);
+        if (tr.length > asked.length) parts.push(`nothing to ask about in ${tr.length - asked.length}`);
+        parts.push(`offered ${fires.length} in ${sess.size} session${sess.size === 1 ? '' : 's'}${fires.length && !fires.some(r => r.injected) ? ' (shadow: said nothing)' : ''}${sentText ? ` (text went out in ${sentText})` : ''}`);
+        const cache = new Map();
+        const linesOf = (session) => { if (!cache.has(session)) { const f = findTranscript(session); cache.set(session, f ? lazyLines(f) : null); } return cache.get(session); };
+        const named = [0, 0];
+        const loaded = [0, 0];
+        for (const r of fires.filter(x => x.injected).slice(-100)) {
+          const lines = linesOf(r.session);
+          if (!lines || r.agent || typeof r.skill !== 'string' || !r.skill) continue;
+          if (r.form === 'body' || r.form === 'body-cut') { const n = namedInReplies(lines, r.skill, Date.parse(r.ts)); if (n !== null) { named[0]++; if (n) named[1]++; } }
+          else { loaded[0]++; if (loadedAfter(lines, r.skill, Date.parse(r.ts))) loaded[1]++; }
+        }
+        if (named[0]) parts.push(`the agent named the skill in its next replies in ${named[1]} of ${named[0]} (${pct(named)}%)`);
+        if (loaded[0]) parts.push(`for pointers, the agent then loaded the skill in ${loaded[1]} of ${loaded[0]} (${pct(loaded)}%)`);
+        if (!named[0] && !loaded[0]) parts.push('follow-through not measurable yet');
+        const quiet = mine.length - fires.length;
+        if (quiet) parts.push(`${quiet} suppressed or missing`);
+        out(`tools:   tool-turn judge (${jt.mode}): ${parts.join('; ')}`);
+      }
+    }
+  }
+  if (compiled.cue) for (const l of cueLines(compiled.cue, rows, hours, cut)) out(l);
+  let errs = '';
+  try { errs = fs.readFileSync(P.errors, 'utf8').trim().split('\n').slice(-3).join('\n'); } catch { /* none */ }
+  out(errs ? `errors:  (last 3)\n${errs}` : 'errors:  none');
+}
+
+// ─── main ────────────────────────────────────────────────────────────────────
+
+const [cmd, ...rest] = process.argv.slice(2);
+const commands = { validate: cmdValidate, try: cmdTry, mode: cmdMode, status: cmdStatus, pool: cmdPool, judge: cmdJudge, enable: a => cmdToggle('enable', a), disable: a => cmdToggle('disable', a) };
+if (!commands[cmd]) die(`usage: skill-router validate | try | mode [off|shadow|inject] | status [--hours N] | pool [--dry-run] | judge [on|off] | enable|disable [--apply]\n(see the header of ${__filename})`, 64);
+Promise.resolve(commands[cmd](rest)).catch((e) => die(`skill-router ${cmd} failed: ${(e && e.message) || e}`, 1));
